@@ -201,6 +201,54 @@ printed if `nft` rejects it.
 There is no cache: every run fetches current data from ipdeny.com, two requests
 per country, one for each address family, so v4 and v6 always share a timestamp.
 
+## Keeping it fresh
+
+The table lives in the kernel, and the country data is stale after a day. A
+oneshot service at boot plus a daily timer solves both, because the script
+rebuilds the table from scratch — there is nothing to persist.
+
+```ini
+# /etc/systemd/system/nft-geoblock.service
+[Unit]
+Description=Country IP block for nftables
+After=nftables.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/nft-geoblock.sh -p 80,443 DE RU
+```
+
+```ini
+# /etc/systemd/system/nft-geoblock.timer
+[Unit]
+Description=Refresh the country IP block
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+```bash
+sudo install -m 0755 nft-geoblock.sh /usr/local/sbin/nft-geoblock.sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now nft-geoblock.timer
+systemctl list-timers nft-geoblock.timer
+journalctl -u nft-geoblock.service
+```
+
+If an update fails, the script aborts before touching anything and the previous
+table keeps filtering: an outage at ipdeny never leaves you unprotected.
+
+If you prefer to keep the ruleset in `/etc/nftables.conf`, save it after a run
+with `nft list table inet geoip > /etc/nftables.d/geoip.nft` and `include` that
+file — you still need the timer to refresh the addresses.
+
 ## Removing
 
 ```bash
