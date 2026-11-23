@@ -1,51 +1,49 @@
 #!/usr/bin/env bash
 #
-# nft-geoblock.sh -- Länder-IP-Bereiche in nftables-Sets laden und filtern.
+# nft-geoblock.sh -- load country IP ranges into nftables sets and filter by them.
 #
 # usage: nft-geoblock.sh [-n name] [-p ports] [-P proto] [-t trusted] [-w] [-s] CC [...]
 #        nft-geoblock.sh [-n name] --check IP
 #        nft-geoblock.sh [-t trusted] --list CC [...]
 #
-#   -n name    Tabellenname (Default: geoip). Setnamen: <name>, <name>6, acme
-#   -p ports   Ports/Bereiche, kommagetrennt, z.B. 80,443 oder 1000-2000.
-#              Ohne -p wird der gesamte Verkehr gefiltert.
-#   -P proto   any (Default: tcp+udp), tcp oder udp
-#   -t trusted Adressen/CIDRs, die nie gefiltert werden. Wiederholbar,
-#              Einträge kommagetrennt.
-#   -w         Whitelist-Modus (Default: Blacklist)
-#   -s         Port 22 (SSH) darf gefiltert werden
-#   --list     Präfixe ausgeben (IPv4 zuerst, dann IPv6), nichts anwenden,
-#              kein root nötig
-#   --check IP Prüfen, ob IP in den geladenen Sets liegt (braucht python3)
+#   -n name    table name (default: geoip). Set names: <name>, <name>6, acme
+#   -p ports   ports/ranges, comma separated, e.g. 80,443 or 1000-2000.
+#              Without -p all traffic is filtered.
+#   -P proto   any (default: tcp+udp), tcp or udp
+#   -t trusted addresses/CIDRs that are never filtered. Repeatable,
+#              entries comma separated.
+#   -w         whitelist mode (default: blacklist)
+#   -s         allow port 22 (SSH) to be filtered
+#   --list     print the prefixes (IPv4 first, then IPv6), apply nothing,
+#              no root needed
+#   --check IP report whether IP is inside the loaded sets (needs python3)
 #
-# Datenquellen
+# Data sources
 #   IPv4  https://www.ipdeny.com/ipblocks/data/countries/<cc>.zone
 #   IPv6  https://www.ipdeny.com/ipv6/ipaddresses/blocks/<cc>.zone
-#   Beide im selben Lauf, damit v4 und v6 denselben Stand haben. Kein Cache.
+#   Both in the same run so v4 and v6 share one timestamp. No cache.
 #
-# Prüfungen -- das Regelwerk wird erst nach allen Prüfungen geladen:
-#   P1  Netzwerk- oder Serverfehler beim Download   -> nichts angewendet
-#   P2  das IPv4-Set bliebe leer                    -> nichts angewendet
-#   P3  nft -c lehnt das Regelwerk ab                -> nichts angewendet
-#   HTTP 404 ist kein Fehler: bei IPv4 heißt es "dieses Land gibt es nicht",
-#   bei IPv6 "dieses Land hat keinen IPv6-Raum"; die Antwort wird übersprungen.
+# Checks -- the ruleset is loaded only after all of them pass:
+#   P1  network or server error while downloading   -> nothing applied
+#   P2  the IPv4 set would be empty                 -> nothing applied
+#   P3  nft -c rejects the ruleset                  -> nothing applied
+#   HTTP 404 is not an error: for IPv4 it means "no such country", for IPv6
+#   "this country has no IPv6 space", and the answer is skipped.
 #
-# Das Script engt ein bestehendes Regelwerk nur ein, es weicht es nie auf:
-# nftables wertet jede Basiskette desselben Hooks unabhängig aus, und ein Drop
-# gewinnt gegen ein Accept einer anderen Kette. Die Accept-Regeln in dieser
-# Tabelle sind deshalb kein Zugriff, sondern nur ein vorzeitiges Verlassen der
-# Kette. Auf einem Host mit "policy drop" entscheidet weiterhin dessen eigene
-# Firewall, was durchkommt.
+# The script can only narrow an existing ruleset, never widen it: nftables
+# evaluates every base chain of a hook independently, and a drop wins over an
+# accept in another chain. The accept rules in this table are therefore not a
+# grant of access, only an early exit from this chain. On a host with
+# "policy drop" its own firewall still decides what gets through.
 #
-# Kette "in_ports" wird aus input und forward angesprungen. Der Port-Filter
-# (-p) gilt in beiden Pfaden; mangle (-150) liegt vor dstnat (-100), es wird
-# also der Port gefiltert, den der Client gewählt hat, nicht ein DNAT-Ziel.
+# Chain "in_ports" is jumped to from input and forward. The port filter (-p)
+# applies to both paths; mangle (-150) runs before dstnat (-100), so the port
+# matched is the one the client dialled, not a DNAT target.
 #
-# Certbot: betrifft -p Port 80 (oder fehlt -p), werden Renewal-Hooks
-# geschrieben. Sie legen ein Element im Set "acme" ab, das nach 15 Minuten von
-# selbst abläuft. Existiert die Tabelle nicht, ist Port 80 nicht gefiltert und
-# der Hook meldet Erfolg. Hooks werden entfernt, wenn Port 80 nicht mehr
-# betroffen ist.
+# Certbot: if -p covers port 80 (or -p is absent), renewal hooks are written.
+# They add an element to the set "acme" which expires on its own after 15
+# minutes. If the table does not exist, port 80 is not filtered and the hook
+# reports success. Hooks are removed when port 80 is no longer affected.
 
 set -euo pipefail
 
@@ -63,8 +61,8 @@ CCS=()
 BASE4=https://www.ipdeny.com/ipblocks/data/countries
 BASE6=https://www.ipdeny.com/ipv6/ipaddresses/blocks
 
-# Öffentlich geroutete Adressen sind das Ziel; diese Bereiche sind lokal und
-# werden nie gefiltert (Docker-Bridges, LAN, Link-Local, Benchmark-Netze).
+# Publicly routed addresses are the target; these ranges are local and are
+# never filtered (docker bridges, LAN, link-local, benchmarking ranges).
 BOGONS4="10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 198.18.0.0/15"
 BOGONS6="::1/128, fc00::/7, fe80::/10"
 
@@ -75,7 +73,7 @@ KEEP=0
 
 cleanup() {
     if (( KEEP )); then
-        printf '%s: generiertes Regelwerk liegt in %s\n' "$PROG" "$WORK/ruleset.nft" >&2
+        printf '%s: generated ruleset kept in %s\n' "$PROG" "$WORK/ruleset.nft" >&2
     else
         rm -rf "$WORK"
     fi
@@ -119,7 +117,7 @@ esac
 SET4=$NAME
 SET6=${NAME}6
 
-# --------------------------------------------------------------- Länder ----
+# ------------------------------------------------------------- countries ----
 if (( ${#CCS[@]} > 0 )); then
     for cc in "${!CCS[@]}"; do
         CCS[$cc]=${CCS[$cc]^^}
@@ -129,7 +127,7 @@ if (( ${#CCS[@]} > 0 )); then
 fi
 require_ccs() { (( ${#CCS[@]} )) || usage; }
 
-# ------------------------------------------------------------- trusted ------
+# --------------------------------------------------------------- trusted ----
 T4=(); T6=()
 for spec in "${TRUSTED[@]+"${TRUSTED[@]}"}"; do
     IFS=',' read -r -a parts <<< "$spec"
@@ -141,7 +139,7 @@ for spec in "${TRUSTED[@]+"${TRUSTED[@]}"}"; do
     done
 done
 
-# ---------------------------------------------------------------- Ports -----
+# ----------------------------------------------------------------- ports ----
 validate_ports() {
     local ports=$1 p lo hi
     local IFS=','
@@ -197,9 +195,9 @@ elif (( SSH_PROTECTED )); then
     SSH_EXC="tcp dport 22"
 fi
 
-# ------------------------------------------------------------- Downloads ----
-# http_get URL DATEI
-#   0 = 200, 1 = 404, 2 = alles andere
+# ------------------------------------------------------------- downloads ----
+# http_get URL FILE
+#   0 = 200, 1 = 404, 2 = anything else
 http_get() {
     local url=$1 out=$2 code
     code=$(curl -sS -o "$out" -w '%{http_code}' \
@@ -250,7 +248,7 @@ if (( LIST )); then
     exit 0
 fi
 
-# ------------------------------------------------------------------ Setup ---
+# ------------------------------------------------------------------ setup ---
 [[ $EUID -eq 0 ]]           || die "must be run as root"
 command -v nft  >/dev/null  || die "nft not installed"
 command -v curl >/dev/null  || die "curl not installed"
@@ -285,7 +283,7 @@ print(("IN SET via " + ", ".join(hits)) if hits else "NOT IN SET")
     exit 0
 fi
 
-# ------------------------------------------------------------ Regelwerk -----
+# ---------------------------------------------------------------- ruleset ---
 require_ccs
 fetch_countries
 
@@ -354,7 +352,7 @@ emit_ruleset() {
 
 emit_ruleset > "$WORK/ruleset.nft"
 
-# ------------------------------------------------------------------- P3 -----
+# --------------------------------------------------------------------- P3 ---
 if ! nft -c -f "$WORK/ruleset.nft"; then
     KEEP=1
     die "syntax check failed -- nothing applied"
@@ -362,7 +360,7 @@ fi
 
 nft -f "$WORK/ruleset.nft"
 
-# --------------------------------------------------------------- Certbot ----
+# --------------------------------------------------------------- certbot ----
 certbot_present() {
     command -v certbot >/dev/null 2>&1 || [[ -d /etc/letsencrypt ]]
 }
@@ -375,30 +373,30 @@ install_hooks() {
 
     sed "s/__TABLE_NAME__/$NAME/g" > "$pre" <<'PRE_EOF'
 #!/usr/bin/env bash
-# Erzeugt von nft-geoblock.sh -- nicht von Hand ändern.
+# Generated by nft-geoblock.sh -- do not edit by hand.
 set -uo pipefail
 
 TABLE='__TABLE_NAME__'
 SET='acme'
 
 if ! nft list table inet "$TABLE" >/dev/null 2>&1; then
-    echo "nft-geoblock: Tabelle inet $TABLE existiert nicht, Port 80 ist nicht gefiltert"
+    echo "nft-geoblock: table inet $TABLE does not exist, port 80 is not filtered"
     exit 0
 fi
 if ! nft list set inet "$TABLE" "$SET" >/dev/null 2>&1; then
-    echo "nft-geoblock: Set $SET fehlt in Tabelle inet $TABLE -- nft-geoblock.sh erneut ausführen"
+    echo "nft-geoblock: set $SET missing in table inet $TABLE -- run nft-geoblock.sh again"
     exit 1
 fi
 if ! nft add element inet "$TABLE" "$SET" '{ 80 timeout 15m }'; then
-    echo "nft-geoblock: Port 80 konnte nicht geöffnet werden"
+    echo "nft-geoblock: could not open port 80"
     exit 1
 fi
-echo "nft-geoblock: Port 80 für 15 Minuten geöffnet"
+echo "nft-geoblock: port 80 opened for 15 minutes"
 PRE_EOF
 
     sed "s/__TABLE_NAME__/$NAME/g" > "$post" <<'POST_EOF'
 #!/usr/bin/env bash
-# Erzeugt von nft-geoblock.sh -- nicht von Hand ändern.
+# Generated by nft-geoblock.sh -- do not edit by hand.
 set -uo pipefail
 
 TABLE='__TABLE_NAME__'
@@ -408,7 +406,7 @@ if ! nft list table inet "$TABLE" >/dev/null 2>&1; then
     exit 0
 fi
 nft flush set inet "$TABLE" "$SET" 2>/dev/null || true
-echo "nft-geoblock: Port 80 wieder geschlossen"
+echo "nft-geoblock: port 80 closed again"
 POST_EOF
 
     chmod 0755 "$pre" "$post"
