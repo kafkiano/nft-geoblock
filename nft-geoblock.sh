@@ -2,33 +2,46 @@
 #
 # nft-geoblock.sh -- load country IP ranges into nftables sets and filter by them.
 #
-# usage: nft-geoblock.sh [-n name] [-p ports] [-P proto] [-t trusted] [-w] [-s] CC [...]
+# usage: nft-geoblock.sh [-n name] [-p ports] [-P proto] [-t trusted] [-i ifaces]
+#                        [-w] [-s] [-a] [-f] CC [...]
 #        nft-geoblock.sh [-n name] --check IP
-#        nft-geoblock.sh [-t trusted] --list CC [...]
+#        nft-geoblock.sh [-a] --list CC [...]
 #
-#   -n name    table name (default: geoip). Set names: <name>, <name>6, acme
+#   -n name    table name (default: geoip). Set names: <name>, <name>6, acme,
+#              stamp
 #   -p ports   ports/ranges, comma separated, e.g. 80,443 or 1000-2000.
 #              Without -p all traffic is filtered.
 #   -P proto   any (default: tcp+udp), tcp or udp
 #   -t trusted addresses/CIDRs that are never filtered. Repeatable,
 #              entries comma separated.
+#   -i ifaces  filter everything that arrives on these interfaces (comma
+#              separated, trailing * allowed) instead of only what is
+#              addressed to this host. For routed guests with public addresses.
 #   -w         whitelist mode (default: blacklist)
 #   -s         allow port 22 (SSH) to be filtered
+#   -a         use ipdeny's aggregated IPv4 lists (fewer, larger prefixes)
+#   -f         accept a list that shrank by more than half (skip check P4)
 #   --list     print the prefixes (IPv4 first, then IPv6), apply nothing,
 #              no root needed
 #   --check IP report whether IP is inside the loaded sets (needs python3)
 #
 # Data sources
 #   IPv4  https://www.ipdeny.com/ipblocks/data/countries/<cc>.zone
+#         https://www.ipdeny.com/ipblocks/data/aggregated/<cc>-aggregated.zone (-a)
 #   IPv6  https://www.ipdeny.com/ipv6/ipaddresses/blocks/<cc>.zone
-#   Both in the same run so v4 and v6 share one timestamp. No cache.
+#   plus the MD5SUM file next to each. Both families in the same run so v4 and
+#   v6 share one timestamp. No cache.
 #
 # Checks -- the ruleset is loaded only after all of them pass:
 #   P1  network or server error while downloading   -> nothing applied
-#   P2  the IPv4 set would be empty                 -> nothing applied
-#   P3  nft -c rejects the ruleset                  -> nothing applied
+#   P2  a list does not match ipdeny's MD5SUM       -> nothing applied
+#   P3  the IPv4 set would be empty                 -> nothing applied
+#   P4  same countries as the loaded table, but the list is less than half
+#       as long                                     -> nothing applied (-f)
+#   P5  nft -c rejects the ruleset                  -> nothing applied
 #   HTTP 404 is not an error: for IPv4 it means "no such country", for IPv6
-#   "this country has no IPv6 space", and the answer is skipped.
+#   "this country has no IPv6 space", and the answer is skipped. A missing
+#   MD5SUM file is reported and the data is used unverified.
 #
 # The script can only narrow an existing ruleset, never widen it: nftables
 # evaluates every base chain of a hook independently, and a drop wins over an
@@ -36,9 +49,13 @@
 # grant of access, only an early exit from this chain. On a host with
 # "policy drop" its own firewall still decides what gets through.
 #
-# Chain "in_ports" is jumped to from input and forward. The port filter (-p)
-# applies to both paths; mangle (-150) runs before dstnat (-100), so the port
-# matched is the one the client dialled, not a DNAT target.
+# One base chain, hook prerouting, priority mangle (-150): after conntrack
+# (-200), so "ct state" works, and before dstnat (-100), so the port matched
+# is the one the client dialled, not a DNAT target. Priorities only order
+# chains of the same hook; input and forward run after prerouting and would
+# see the translated port. The chain looks only at packets addressed to this
+# host ("fib daddr type local": its own services and published ports) or,
+# with -i, at packets arriving on the named interfaces.
 #
 # Certbot: if -p covers port 80 (or -p is absent), renewal hooks are written.
 # They add an element to the set "acme" which expires on its own after 15
@@ -55,10 +72,14 @@ WHITELIST=0
 SSH_PROTECTED=1
 LIST=0
 CHECK_IP=""
+IFACES=""
+AGG=0
+FORCE=0
 TRUSTED=()
 CCS=()
 
 BASE4=https://www.ipdeny.com/ipblocks/data/countries
+BASE4A=https://www.ipdeny.com/ipblocks/data/aggregated
 BASE6=https://www.ipdeny.com/ipv6/ipaddresses/blocks
 
 # Publicly routed addresses are the target; these ranges are local and are
@@ -84,11 +105,18 @@ die() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
 
 usage() {
     cat >&2 <<EOF
-usage: $PROG [-n name] [-p ports] [-P proto] [-t trusted] [-w] [-s] CC [...]
+usage: $PROG [-n name] [-p ports] [-P proto] [-t trusted] [-i ifaces]
+       ${PROG//?/ } [-w] [-s] [-a] [-f] CC [...]
        $PROG [-n name] --check IP
-       $PROG [-t trusted] --list CC [...]
+       $PROG [-a] --list CC [...]
 EOF
     exit 2
+}
+
+join4() {
+    local out="" x
+    for x in "$@"; do out+="${out:+, }$x"; done
+    printf '%s' "$out"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -97,8 +125,11 @@ while [[ $# -gt 0 ]]; do
         -p)        [[ $# -ge 2 ]] || usage; PORTS=$2;      shift 2 ;;
         -P)        [[ $# -ge 2 ]] || usage; PROTO=$2;      shift 2 ;;
         -t)        [[ $# -ge 2 ]] || usage; TRUSTED+=("$2"); shift 2 ;;
+        -i)        [[ $# -ge 2 ]] || usage; IFACES=$2;     shift 2 ;;
         -w)        WHITELIST=1;                            shift   ;;
         -s)        SSH_PROTECTED=0;                        shift   ;;
+        -a)        AGG=1;                                  shift   ;;
+        -f)        FORCE=1;                                shift   ;;
         --list)    LIST=1;                                 shift   ;;
         --check)   [[ $# -ge 2 ]] || usage; CHECK_IP=$2;    shift 2 ;;
         -h|--help) usage ;;
@@ -109,6 +140,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ $NAME =~ ^[A-Za-z0-9_]+$ ]] || die "invalid table name '$NAME'"
+case $NAME in
+    acme|stamp) die "table name '$NAME' is reserved (it is the name of a set)" ;;
+esac
 case $PROTO in
     any|tcp|udp) ;;
     *) die "invalid protocol '$PROTO' (any, tcp, udp)" ;;
@@ -116,6 +150,32 @@ esac
 
 SET4=$NAME
 SET6=${NAME}6
+
+SUFFIX4=""
+if (( AGG )); then
+    BASE4=$BASE4A
+    SUFFIX4=-aggregated
+fi
+
+# ----------------------------------------------------------------- scope ----
+# Which packets are looked at. Default: those addressed to this host, before
+# DNAT -- its own services and every published port. With -i: everything that
+# arrives on the named interfaces, including traffic routed on to guests.
+SCOPE="fib daddr type local "
+SCOPE_SHOW=local
+IFL=(); IFQ=()
+if [[ -n $IFACES ]]; then
+    IFS=',' read -r -a parts <<< "$IFACES"
+    for e in "${parts[@]}"; do
+        e=${e// /}
+        [[ -n $e ]] || continue
+        [[ $e =~ ^[A-Za-z0-9_.-]{1,15}\*?$ ]] || die "invalid interface '$e'"
+        IFL+=("$e"); IFQ+=("\"$e\"")
+    done
+    (( ${#IFL[@]} )) || die "-i needs at least one interface"
+    SCOPE="iifname { $(join4 "${IFQ[@]}") } "
+    SCOPE_SHOW=$(IFS=,; printf '%s' "${IFL[*]}")
+fi
 
 # ------------------------------------------------------------- countries ----
 if (( ${#CCS[@]} > 0 )); then
@@ -210,27 +270,66 @@ http_get() {
     esac
 }
 
+# fetch_sums FAMILY
+#   Leaves ipdeny's checksum list in $WORK/sums<FAMILY>, or no file if ipdeny
+#   has none for that family.
+fetch_sums() {
+    local f=$1 base=$BASE4 rc=0
+    [[ $f == 6 ]] && base=$BASE6
+    http_get "$base/MD5SUM" "$WORK/sums$f" || rc=$?
+    case $rc in
+        2) die "download of the IPv$f checksum file failed -- nothing applied" ;;
+        1) rm -f "$WORK/sums$f"
+           printf '%s: ipdeny has no checksum file for IPv%s, data is not verified\n' "$PROG" "$f" >&2 ;;
+    esac
+}
+
+# sum_ok FAMILY FILE NAME
+sum_ok() {
+    local f=$1 file=$2 name=$3 want have
+    [[ -f $WORK/sums$f ]] || return 0
+    want=$(awk -v n="$name" '{ x = $NF; sub(/^\*/, "", x); sub(/.*\//, "", x)
+                               if (x == n) { print tolower($1); exit } }' "$WORK/sums$f")
+    have=$(md5sum < "$file")
+    [[ -n $want && $want == "${have%% *}" ]]
+}
+
+# verify FAMILY FILE NAME -- check P2. One retry with a fresh checksum file
+# covers the case that ipdeny published new data between the two requests.
+verify() {
+    sum_ok "$@" && return 0
+    fetch_sums "$1"
+    sum_ok "$@" || die "checksum mismatch for $3 (IPv$1) -- nothing applied"
+}
+
 fetch_countries() {
-    local cc rc lines4 lines6
+    local cc rc lines4 lines6 n4 n6
     : > "$WORK/e4"
     : > "$WORK/e6"
+    fetch_sums 4
+    fetch_sums 6
     for cc in "${CCS[@]}"; do
+        n4=${cc,,}$SUFFIX4.zone
+        n6=${cc,,}.zone
+
         rc=0
-        http_get "$BASE4/${cc,,}.zone" "$WORK/z4" || rc=$?
+        http_get "$BASE4/$n4" "$WORK/z4" || rc=$?
         case $rc in
             2) die "download failed for $cc -- nothing applied" ;;
             1) printf '%s: country %s has no IPv4 data at ipdeny, skipping\n' "$PROG" "$cc" >&2
                continue ;;
         esac
+        verify 4 "$WORK/z4" "$n4"
         lines4=$(awk '/^[0-9]/ { print $1 }' "$WORK/z4" | tee -a "$WORK/e4" | wc -l)
         (( lines4 > 0 )) || die "no IPv4 prefixes returned for $cc -- nothing applied"
 
         rc=0
-        http_get "$BASE6/${cc,,}.zone" "$WORK/z6" || rc=$?
+        http_get "$BASE6/$n6" "$WORK/z6" || rc=$?
         case $rc in
             2) die "download failed for $cc (IPv6) -- nothing applied" ;;
             1) continue ;;
         esac
+        verify 6 "$WORK/z6" "$n6"
         lines6=$(awk '/:/ { print $1 }' "$WORK/z6" | tee -a "$WORK/e6" | wc -l)
         if (( lines6 == 0 )); then
             printf '%s: no IPv6 prefixes for %s\n' "$PROG" "$cc" >&2
@@ -242,16 +341,18 @@ fetch_countries() {
 # ----------------------------------------------------------------- --list ---
 if (( LIST )); then
     require_ccs
-    command -v curl >/dev/null || die "curl not installed"
+    command -v curl   >/dev/null || die "curl not installed"
+    command -v md5sum >/dev/null || die "md5sum not installed"
     fetch_countries
     cat "$WORK/e4" "$WORK/e6"
     exit 0
 fi
 
 # ------------------------------------------------------------------ setup ---
-[[ $EUID -eq 0 ]]           || die "must be run as root"
-command -v nft  >/dev/null  || die "nft not installed"
-command -v curl >/dev/null  || die "curl not installed"
+[[ $EUID -eq 0 ]]            || die "must be run as root"
+command -v nft    >/dev/null || die "nft not installed"
+command -v curl   >/dev/null || die "curl not installed"
+command -v md5sum >/dev/null || die "md5sum not installed"
 
 exec 9>"/run/nft-geoblock-$NAME.lock"
 flock -n 9 || die "another instance is already working on table '$NAME'"
@@ -293,42 +394,79 @@ e6=$(wc -l < "$WORK/e6")
 if (( WHITELIST && e6 == 0 )); then
     printf '%s: warning: no IPv6 space for the selected countries, whitelist mode drops all IPv6\n' "$PROG" >&2
 fi
+for e in "${IFL[@]+"${IFL[@]}"}"; do
+    [[ $e == *\* || -e /sys/class/net/$e ]] ||
+        printf '%s: warning: interface %s does not exist (yet), nothing arrives on it\n' "$PROG" "$e" >&2
+done
 
-join4() {
-    local out="" x
-    for x in "$@"; do out+="${out:+, }$x"; done
-    printf '%s' "$out"
-}
+has() { nft list "$@" >/dev/null 2>&1; }
+
+# --------------------------------------------------------------------- P4 ---
+# The set "stamp" holds no elements, only a comment: which countries the
+# loaded table was built from and how many prefixes that gave. A list that is
+# suddenly less than half as long for the same countries is refused; a
+# different selection (or -a) is a different list and is not compared.
+SEL=$(printf '%s|%s' "${CCS[*]}" "$AGG" | md5sum)
+SEL=${SEL:0:16}
+STAMP="sel=$SEL n4=$e4 n6=$e6"
+old=$(nft list set inet "$NAME" stamp 2>/dev/null | sed -n 's/.*comment "\([^"]*\)".*/\1/p') || old=""
+if [[ $old =~ ^sel=([0-9a-f]+)\ n4=([0-9]+)\ n6=([0-9]+)$ && ${BASH_REMATCH[1]} == "$SEL" ]]; then
+    o4=${BASH_REMATCH[2]}; o6=${BASH_REMATCH[3]}
+    if (( e4 * 2 < o4 || e6 * 2 < o6 )); then
+        msg="same countries, but the list shrank (IPv4 $o4 -> $e4, IPv6 $o6 -> $e6)"
+        (( FORCE )) || die "$msg -- nothing applied (-f to accept)"
+        printf '%s: %s, accepted (-f)\n' "$PROG" "$msg" >&2
+    fi
+fi
 
 emit_ruleset() {
-    local c s
+    local c s def
     printf 'add table inet %s\n' "$NAME"
-    printf 'add set inet %s %s { type ipv4_addr; flags interval; }\n' "$NAME" "$SET4"
-    printf 'add set inet %s %s { type ipv6_addr; flags interval; }\n' "$NAME" "$SET6"
-    printf 'add set inet %s acme { type inet_service; flags timeout; }\n' "$NAME"
-    printf 'add chain inet %s input { type filter hook input priority mangle; policy accept; }\n' "$NAME"
+
+    # Earlier versions hooked into input and forward. Remove those chains.
+    for c in input forward; do
+        if has chain inet "$NAME" "$c"; then
+            printf 'flush chain inet %s %s\n'  "$NAME" "$c"
+            printf 'delete chain inet %s %s\n' "$NAME" "$c"
+        fi
+    done
+
+    printf 'add chain inet %s prerouting { type filter hook prerouting priority mangle; policy accept; }\n' "$NAME"
     printf 'add chain inet %s in_ports\n' "$NAME"
-    printf 'add chain inet %s forward { type filter hook forward priority mangle; policy accept; }\n' "$NAME"
-    for c in input in_ports forward; do
+    for c in prerouting in_ports; do
         printf 'flush chain inet %s %s\n' "$NAME" "$c"
     done
-    for s in "$SET4" "$SET6" acme; do
+
+    printf 'add set inet %s %s { type ipv4_addr; flags interval; }\n' "$NAME" "$SET4"
+    printf 'add set inet %s %s { type ipv6_addr; flags interval; }\n' "$NAME" "$SET6"
+    for s in "$SET4" "$SET6"; do
         printf 'flush set inet %s %s\n' "$NAME" "$s"
     done
+
+    # "acme" is not flushed: a renewal may be in progress, and its elements
+    # expire on their own. A set from an earlier version has no default
+    # timeout and is replaced once.
+    def=$(nft list set inet "$NAME" acme 2>/dev/null) || def=""
+    if [[ -n $def ]] && ! grep -Eq '^[[:space:]]*timeout 15m' <<< "$def"; then
+        printf 'delete set inet %s acme\n' "$NAME"
+    fi
+    printf 'add set inet %s acme { type inet_service; flags timeout; timeout 15m; }\n' "$NAME"
+
+    if has set inet "$NAME" stamp; then
+        printf 'delete set inet %s stamp\n' "$NAME"
+    fi
+    printf 'add set inet %s stamp { type inet_service; comment "%s"; }\n' "$NAME" "$STAMP"
 
     awk -v t="inet $NAME $SET4" '{ printf "add element %s { %s }\n", t, $0 }' "$WORK/e4"
     awk -v t="inet $NAME $SET6" '{ printf "add element %s { %s }\n", t, $0 }' "$WORK/e6"
 
-    printf 'add rule inet %s input iif lo accept\n' "$NAME"
-    printf 'add rule inet %s input ct state established,related counter accept\n' "$NAME"
+    printf 'add rule inet %s prerouting iif lo accept\n' "$NAME"
+    printf 'add rule inet %s prerouting ct state established,related counter accept\n' "$NAME"
     if [[ -n $SSH_EXC ]]; then
-        printf 'add rule inet %s input %s counter accept\n' "$NAME" "$SSH_EXC"
+        printf 'add rule inet %s prerouting %s counter accept\n' "$NAME" "$SSH_EXC"
     fi
-    printf 'add rule inet %s input tcp dport @acme counter accept\n' "$NAME"
-    printf 'add rule inet %s input %scounter jump in_ports\n' "$NAME" "$PORT_MATCH"
-
-    printf 'add rule inet %s forward ct state established,related counter accept\n' "$NAME"
-    printf 'add rule inet %s forward %scounter jump in_ports\n' "$NAME" "$PORT_MATCH"
+    printf 'add rule inet %s prerouting tcp dport @acme counter accept\n' "$NAME"
+    printf 'add rule inet %s prerouting %s%scounter jump in_ports\n' "$NAME" "$SCOPE" "$PORT_MATCH"
 
     printf 'add rule inet %s in_ports ip saddr { %s } counter accept\n' "$NAME" "$BOGONS4"
     printf 'add rule inet %s in_ports ip6 saddr { %s } counter accept\n' "$NAME" "$BOGONS6"
@@ -352,7 +490,7 @@ emit_ruleset() {
 
 emit_ruleset > "$WORK/ruleset.nft"
 
-# --------------------------------------------------------------------- P3 ---
+# --------------------------------------------------------------------- P5 ---
 if ! nft -c -f "$WORK/ruleset.nft"; then
     KEEP=1
     die "syntax check failed -- nothing applied"
@@ -425,6 +563,6 @@ fi
 
 mode=blacklist; (( WHITELIST )) && mode=whitelist
 [ "$PROTO" = any ] && PROTO_SHOW="tcp+udp" || PROTO_SHOW=$PROTO
-printf '%s: mode=%s proto=%s v4=%s v6=%s trusted=%s ports=%s\n' \
+printf '%s: mode=%s proto=%s v4=%s v6=%s trusted=%s ports=%s scope=%s\n' \
     "$NAME" "$mode" "$PROTO_SHOW" "$e4" "$e6" \
-    "$(( ${#T4[@]} + ${#T6[@]} ))" "${PORTS:-all}"
+    "$(( ${#T4[@]} + ${#T6[@]} ))" "${PORTS:-all}" "$SCOPE_SHOW"
