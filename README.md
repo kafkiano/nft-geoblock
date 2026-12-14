@@ -24,7 +24,7 @@ nothing is applied.
 ## Usage
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/kafkiano/nft-geoblock/<commit>/nft-geoblock.sh
+curl -fsSLO https://raw.githubusercontent.com/kafkiano/nft-geoblock/main/nft-geoblock.sh
 less nft-geoblock.sh
 chmod +x nft-geoblock.sh
 sudo ./nft-geoblock.sh -p 80,443 DE RU
